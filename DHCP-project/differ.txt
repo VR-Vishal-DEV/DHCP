@@ -1,0 +1,269 @@
+diff --git a/include/dhcp.h b/include/dhcp.h
+index e575531..99dfc10 100644
+--- a/include/dhcp.h
++++ b/include/dhcp.h
+@@ -13,12 +13,14 @@
+ #define IP_LEN 16
+ 
+ typedef enum {
+-    DHCP_DISCOVER = 1,
+-    DHCP_OFFER,
+-    DHCP_REQUEST,
+-    DHCP_ACK,
+-    DHCP_NAK
+-} dhcp_msg_type_t;
++     DHCP_DISCOVER = 1,
++     DHCP_OFFER,
++     DHCP_REQUEST,
++     DHCP_ACK,
++     DHCP_NAK,
++     DHCP_RENEW,
++     DHCP_RELEASE 
++ } dhcp_msg_type_t;
+ 
+ 
+ typedef struct {
+@@ -50,6 +52,8 @@ char* get_subnet_mask();
+ char* get_gateway();
+ int get_lease_time();
+ void load_config();
++void lease_free(char *ip);
++int renew_lease(char *client_id, char *ip);
+ void init_leases();
+ char* get_ip_from_lease(char *client_id);   
+ int confirm_lease(char *client_id, char *ip);
+diff --git a/logs/serverlog.log b/logs/serverlog.log
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/src/client.c b/src/client.c
+index 3184fdb..e0448e4 100644
+--- a/src/client.c
++++ b/src/client.c
+@@ -1,10 +1,34 @@
+ #include "../include/dhcp.h"
+ #include <stdio.h>
+-
++#include <signal.h>
+ #define SERVER_PORT 1111
+ #define BUFFER_SIZE 1024
+ 
++int sockfd_global;
++struct sockaddr_in server_addr_global;
++socklen_t addr_len_global;
++char client_id_global[MAX_CLIENT_ID];
++char assigned_ip_global[IP_LEN];
++void handle_exit(int sig) {
++    printf("\n[CLIENT] Caught Ctrl+C → Sending RELEASE to server\n");
++
++    dhcp_packet_t pkt;
++    char buffer[BUFFER_SIZE];
++
++    memset(&pkt, 0, sizeof(pkt));
++    pkt.msg_type = DHCP_RELEASE;  // You can change to DHCP_RELEASE if you add it
++    strcpy(pkt.client_id, client_id_global);
++    strcpy(pkt.requested_ip, assigned_ip_global);
++
++    serialize_packet(&pkt, buffer);
++
++    sendto(sockfd_global, buffer, sizeof(pkt), 0,
++           (struct sockaddr *)&server_addr_global, addr_len_global);
+ 
++    printf("[CLIENT] Release packet sent. Exiting...\n");
++    close(sockfd_global);
++    exit(0);
++}
+ 
+ 
+ int main(int argc, char *argv[]) {
+@@ -41,7 +65,11 @@ int main(int argc, char *argv[]) {
+     server_addr.sin_addr.s_addr = inet_addr("255.255.255.255");
+ 
+     log_event("INFO", "Client started");
+-
++     sockfd_global = sockfd;
++    server_addr_global = server_addr;
++    addr_len_global = sizeof(server_addr);
++    strcpy(client_id_global, argv[1]);
++    signal(SIGINT, handle_exit); 
+     discover:
+     memset(&pkt, 0, sizeof(pkt));
+     pkt.msg_type = DHCP_DISCOVER;
+@@ -64,6 +92,10 @@ int main(int argc, char *argv[]) {
+         perror("Failed to receive OFFER");
+         exit(1);
+     }
++    // FIX: Save server address (very important)
++server_addr = from_addr;
++server_addr_global = from_addr;
++addr_len_global = sizeof(from_addr);
+ 
+     deserialize_packet(buffer, &response);
+     if(response.msg_type == DHCP_NAK ){
+@@ -72,10 +104,7 @@ int main(int argc, char *argv[]) {
+         sleep(response.lease_time);
+         goto discover;
+     }
+-    else if(response.msg_type == DHCP_OFFER){
+-        ;
+-    }
+-    else{
++    else if(response.msg_type != DHCP_OFFER){
+         log_event("ERROR", "Invalid OFFER received");
+         exit(1);
+     }
+@@ -96,7 +125,7 @@ int main(int argc, char *argv[]) {
+     serialize_packet(&pkt, buffer);
+ 
+     sendto(sockfd, buffer, sizeof(dhcp_packet_t), 0,
+-           (struct sockaddr*)&from_addr, addr_len);
++           (struct sockaddr*)&server_addr, sizeof(server_addr));
+     printf("DEBUG requested_ip: %s\n", offered_ip);
+     log_event("INFO", "REQUEST sent");
+ 
+@@ -124,6 +153,42 @@ int main(int argc, char *argv[]) {
+     printf(" Default Gateway: %s\n",response.gateway);
+     printf(" Lease Time: %d seconds\n\n", response.lease_time);
+ 
+-    close(sockfd);
+-    return 0;
++
++time_t start = time(NULL);
++    while (1) {
++    sleep(1);
++
++    if (time(NULL) - start >= response.lease_time / 2) {
++
++        log_event("INFO", "Sending RENEW request");
++
++        memset(&pkt, 0, sizeof(pkt));
++        pkt.msg_type = DHCP_RENEW;
++        strcpy(pkt.client_id, argv[1]);
++        strcpy(pkt.requested_ip, offered_ip);
++
++        serialize_packet(&pkt, buffer);
++
++        sendto(sockfd, buffer, sizeof(dhcp_packet_t), 0,
++               (struct sockaddr*)&server_addr, sizeof(server_addr));
++
++        if (recvfrom(sockfd, buffer, BUFFER_SIZE, 0,
++                     (struct sockaddr*)&from_addr, &addr_len) > 0) {
++
++            deserialize_packet(buffer, &response);
++
++            if (response.msg_type == DHCP_ACK) {
++                printf("Lease renewed! New lease time: %d\n",
++                       response.lease_time);
++
++                // Reset timer for next renewal
++                start = time(NULL);
++            }
++            else {
++                printf("Lease renewal failed.\n");
++            }
++        }
++    }
+ }
++ }
++
+diff --git a/src/ip_lease.c b/src/ip_lease.c
+index 98c1aaf..5829a61 100644
+--- a/src/ip_lease.c
++++ b/src/ip_lease.c
+@@ -114,6 +114,7 @@ char* get_ip_from_lease(char *client_id) {
+ 
+ // -------- CONFIRM LEASE (REQUEST → ACK) --------
+ int confirm_lease(char *client_id, char *ip) {
++	cleanup_leases();
+     for (int i = 0; i < pool_size; i++) {
+ 
+         if (strcmp(ip_pool[i], ip) == 0) {
+@@ -139,6 +140,29 @@ int confirm_lease(char *client_id, char *ip) {
+ 
+     return 0;
+ }
++void lease_free(char *ip) {
++    for (int i = 0; i < pool_size; i++) {
++        if (strcmp(leases[i].ip, ip) == 0) {
++            leases[i].allocated = 0;
++            leases[i].expiry = 0;
++            leases[i].client_id[0] = '\0';
++            return;
++        }
++    }
++}
++int renew_lease(char *client_id, char *ip) {
++cleanup_leases();
++for (int i = 0; i < pool_size; i++) {
++
++        if (strcmp(leases[i].ip, ip) == 0 &&
++            leases[i].allocated &&
++            strcmp(leases[i].client_id, client_id) == 0) {
++            leases[i].expiry = time(NULL) + lease_time;
++            return 1;
++        }
++    }
++    return 0;
++}
+ 
+ // -------- GET NETWORK INFO --------
+ char* get_subnet_mask() {
+diff --git a/src/server.c b/src/server.c
+index 3601317..b4c6283 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -79,7 +79,39 @@ int main() {
+             log_event("INFO", logbuf);
+         }
+ 
+-      
++     else if (pkt.msg_type == DHCP_RENEW) {
++
++    int ok = renew_lease(pkt.client_id, pkt.requested_ip);
++
++    memset(&response, 0, sizeof(response));
++    if (ok) {
++        response.msg_type = DHCP_ACK;
++        strcpy(response.client_id, pkt.client_id);
++        strcpy(response.assigned_ip, pkt.requested_ip);
++        strcpy(response.subnet_mask, get_subnet_mask());
++        strcpy(response.gateway, get_gateway());
++        response.lease_time = get_lease_time();
++
++        serialize_packet(&response, buffer);
++
++        sendto(sockfd, buffer, sizeof(dhcp_packet_t), 0,
++               (struct sockaddr*)&client_addr, addr_len);
++
++        char logbuf[128];
++        sprintf(logbuf, "RENEW-ACK → %s : %s",
++                pkt.client_id, pkt.requested_ip);
++        log_event("INFO", logbuf);
++    }
++    else {
++        response.msg_type = DHCP_NAK;
++
++        serialize_packet(&response, buffer);
++        sendto(sockfd, buffer, sizeof(dhcp_packet_t), 0,
++               (struct sockaddr*)&client_addr, addr_len);
++
++        log_event("WARN", "RENEW denied");
++}
++}
+         else if (pkt.msg_type == DHCP_REQUEST) {
+ 
+             
+@@ -108,8 +140,11 @@ int main() {
+             sprintf(logbuf, "ACK → %s : %s", pkt.client_id, pkt.requested_ip);
+             log_event("INFO", logbuf);
+         }
++	else if (pkt.msg_type == DHCP_RELEASE) {
++             log_event("INFO", "RELEASE received");
++             lease_free(pkt.requested_ip);
++             log_event("INFO", "IP freed");
++}
++     }
+     }
+ 
+-    close(sockfd);
+-    return 0;
+-}
